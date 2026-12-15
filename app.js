@@ -2226,4 +2226,427 @@ createApp({
       m.pontos.forEach(p => { p.selecionado = marcar })
     }
 
-    // Nota que a auditoria passa a ter depois da reversão (ponderada
+    // Nota que a auditoria passa a ter depois da reversão (ponderada pelo peso)
+    const reviewNewScore = computed(() => {
+      const m = reviewModal.value
+      if (!m) return 0
+      const pts = m.item.points || []
+      const revertidos = new Set(reviewSelecionados.value.map(p => p.name))
+      const total = pts.reduce((t, p) => t + (p.peso || 1), 0)
+      const ok = pts.reduce((t, p) => {
+        const conforme = !ehPontoNok(p) || revertidos.has(p.name)
+        return t + (conforme ? (p.peso || 1) : 0)
+      }, 0)
+      return total ? Math.round(ok / total * 100) : 0
+    })
+
+    const saveReview = async () => {
+      const m = reviewModal.value
+      if (!m) return
+      const just = (m.justificativa || '').trim()
+      if (just.length < 10) {
+        showWarning('Descreva a justificativa da decisão (mínimo 10 caracteres)')
+        return
+      }
+      const acatada = m.decision === 'acatada'
+      if (acatada && !reviewSelecionados.value.length) {
+        showWarning('Selecione ao menos um apontamento para reverter, ou rejeite a contestação')
+        return
+      }
+      savingReview.value = true
+      try {
+        const agora = new Date().toISOString()
+        const nome = profile.value?.name || user.value.email
+        const revisao = {
+          status: m.decision,
+          justificativa: just,
+          by: user.value.uid,
+          name: nome,
+          at: agora,
+          pontosRevertidos: acatada ? reviewSelecionados.value.map(p => p.name) : []
+        }
+
+        const patch = {
+          revisao,
+          desconsiderada: false,        // a auditoria continua contando
+          updatedAt: agora
+        }
+
+        let novosPontos = null
+        let novoScore = m.item.score
+
+        if (acatada) {
+          const revertidos = new Set(reviewSelecionados.value.map(p => p.name))
+          novosPontos = (m.item.points || []).map(p => {
+            if (!revertidos.has(p.name) || !ehPontoNok(p)) return p
+            return {
+              ...p,
+              status: 'ok',
+              checked: true,
+              reason: '',
+              obs: '',
+              treatment: null,
+              // guarda o que foi revertido, para o registro não se perder
+              revertido: {
+                motivoOriginal: p.reason || p.obs || '',
+                justificativa: just,
+                por: nome,
+                em: agora
+              }
+            }
+          })
+          novoScore = reviewNewScore.value
+          patch.points = novosPontos
+          patch.score = novoScore
+        }
+
+        const antes = Math.round(m.item.score)
+        patch.historico = arrayUnion(logEntry(
+          acatada
+            ? `Contestação acatada — ${reviewSelecionados.value.length} apontamento(s) revertido(s) (${antes}% → ${novoScore}%)`
+            : 'Contestação rejeitada — avaliação mantida',
+          acatada
+            ? `${reviewSelecionados.value.map(p => p.name).join(' · ')} — ${just}`
+            : just
+        ))
+
+        await updateDoc(doc(db, 'inspections', m.item._id), patch)
+
+        // reflete na tela sem esperar nova leitura
+        const aplicar = (lista) => lista.forEach(a => {
+          if (a._id !== m.item._id) return
+          a.revisao = revisao
+          a.desconsiderada = false
+          if (acatada) { a.points = novosPontos; a.score = novoScore }
+        })
+        aplicar(alertsAudits.value); aplicar(auditsList.value); aplicar(adminAudits.value)
+
+        showSuccess(acatada
+          ? `Contestação acatada. ${reviewSelecionados.value.length} apontamento(s) passaram a conforme — nota ${antes}% → ${novoScore}%.`
+          : 'Contestação rejeitada. A avaliação permanece como está.')
+        closeReview()
+      } catch (e) {
+        showError('Erro ao registrar a decisão: ' + e.message)
+      } finally { savingReview.value = false }
+    }
+
+    /* ==================== TRATATIVA DAS NÃO CONFORMIDADES ==================== */
+    const treatModal = ref(null)   // { row, status, responsavel, prazo, nota, afterUrl, afterDocId }
+    const savingTreat = ref(false)
+    const ncFilter = ref('todas')  // todas | aberta | andamento | resolvida | atrasada
+
+    const treatOf = (p) => (p && p.treatment) || { status: 'aberta' }
+    const isOverdue = (t) => t && t.status !== 'resolvida' && t.prazo && t.prazo < localToday()
+
+    const openTreat = (row) => {
+      const t = row.treatment || {}
+      treatModal.value = {
+        row,
+        status: t.status || 'aberta',
+        responsavel: t.responsavel || '',
+        prazo: t.prazo || '',
+        nota: t.nota || '',
+        afterUrl: t.afterPhotoUrl || '',
+        afterDocId: t.afterPhotoDocId || ''
+      }
+    }
+    const closeTreat = () => { treatModal.value = null }
+
+    const saveTreat = async () => {
+      const m = treatModal.value
+      if (!m) return
+      if (m.status === 'resolvida' && !m.afterUrl && !m.afterDocId) {
+        showWarning('Anexe a foto que comprova a correção'); return
+      }
+      savingTreat.value = true
+      try {
+        const ref0 = doc(db, 'inspections', m.row.docId)
+        const snap = await getDoc(ref0)
+        if (!snap.exists()) throw new Error('Auditoria não encontrada')
+        const data = snap.data()
+        const treatment = {
+          status: m.status,
+          responsavel: m.responsavel.trim(),
+          prazo: m.prazo || '',
+          nota: m.nota.trim(),
+          afterPhotoUrl: m.afterUrl || '',
+          afterPhotoDocId: m.afterDocId || '',
+          updatedAt: new Date().toISOString(),
+          updatedBy: profile.value?.name || user.value.email
+        }
+        if (m.status === 'resolvida') {
+          treatment.resolvedAt = new Date().toISOString()
+          treatment.resolvedBy = profile.value?.name || user.value.email
+        }
+        const pts = (data.points || []).map(p => p.name === m.row.name ? { ...p, treatment } : p)
+        await updateDoc(ref0, {
+          points: pts,
+          historico: arrayUnion(logEntry('Tratativa: ' + m.status, m.row.name + (m.nota ? ' — ' + m.nota.trim() : ''))),
+          updatedAt: new Date().toISOString()
+        })
+        if (m.afterDocId) linkPhotoToAudit(m.afterDocId, m.row.docId)
+        const local = alertsAudits.value.find(a => a._id === m.row.docId)
+        if (local) local.points = pts
+        showSuccess('Tratativa atualizada')
+        closeTreat()
+      } catch (e) { showError('Erro: ' + e.message) }
+      finally { savingTreat.value = false }
+    }
+
+    const treatStats = computed(() => {
+      const s = { aberta: 0, andamento: 0, resolvida: 0, atrasada: 0 }
+      ncAll.value.forEach(r => {
+        const t = r.treatment || { status: 'aberta' }
+        s[t.status || 'aberta'] = (s[t.status || 'aberta'] || 0) + 1
+        if (isOverdue(t)) s.atrasada++
+      })
+      return s
+    })
+
+    /* --- Foto da correção (tratativa) --- */
+    const afterInput = ref(null)
+    const uploadingAfter = ref(false)
+    const triggerAfterPhoto = () => { if (afterInput.value) { afterInput.value.value = ''; afterInput.value.click() } }
+    const onAfterPhotoSelected = async (ev) => {
+      const file = ev.target.files && ev.target.files[0]
+      ev.target.value = ''
+      if (!file || !treatModal.value) return
+      uploadingAfter.value = true
+      try {
+        const blob = await compressToTarget(file)
+        const id = await savePhotoDoc(blob, treatModal.value.row.name, 'after')
+        treatModal.value.afterDocId = id
+        treatModal.value.afterUrl = ''
+        showSuccess(navigator.onLine ? 'Foto da correção anexada' : 'Foto salva. Envio automático depois.')
+      } catch (e) { showError('Erro na foto: ' + e.message) }
+      finally { uploadingAfter.value = false }
+    }
+
+    /* ==================== RELATÓRIO COMPARTILHÁVEL ==================== */
+    const shareData = ref(null)   // auditoria concluída, para o modal de compartilhamento
+
+    const buildReportText = (a) => {
+      const nc = (a.points || []).filter(p => p.status === 'nok' || (p.status == null && p.checked === false))
+      const total = (a.points || []).length
+      const ok = total - nc.length
+      const atingiu = a.score >= (a.meta || meta.value)
+      const L = []
+      L.push('*ControlPoint — Auditoria de Turno*')
+      L.push('')
+      L.push(`*Equipe auditada:* ${a.team}`)
+      L.push(`*Auditada por:* ${a.auditorTeam || '—'}${a.auditorName ? ' (' + a.auditorName + ')' : ''}`)
+      if (a.cobertura && a.coberturaDe) L.push(`_Registrada em cobertura por integrante da ${a.coberturaDe}_`)
+      if (a.desconsiderada) L.push('⚠️ *AVALIAÇÃO DESCONSIDERADA* — contestação acatada pela administração')
+      if (a.revisao && a.revisao.status === 'acatada' && (a.revisao.pontosRevertidos || []).length) {
+        L.push(`_Contestação acatada: ${a.revisao.pontosRevertidos.length} apontamento(s) revertido(s) pela administração_`)
+      }
+      L.push(`*Data:* ${fmtDate(a.date)} · Turno ${a.shift || '-'}`)
+      L.push(`*Conformidade:* ${Math.round(a.score)}% (${ok}/${total}) · Meta ${a.meta || meta.value}% ${atingiu ? '✅' : '⚠️'}`)
+      L.push('')
+      if (!nc.length) {
+        L.push('✅ *Nenhuma não conformidade.* Todos os pontos verificados estão conformes.')
+      } else {
+        L.push(`❌ *Não conformidades (${nc.length}):*`)
+        nc.forEach((p, i) => {
+          L.push(`${i + 1}. ${p.name}`)
+          if (p.reason || p.obs) L.push(`   _${p.reason || p.obs}_`)
+          if (p.photoUrl || p.photoDocId) L.push('   📷 evidência fotográfica registrada no app')
+        })
+      }
+      L.push('')
+      L.push('_Registrado pelo ControlPoint_')
+      return L.join('\n')
+    }
+
+    const shareFromSave = ref(false)
+    const auditPDF = async () => {
+      const a = shareData.value
+      if (!a || !window.jspdf) { showError('Gerador de PDF indisponível'); return }
+      // garante que as evidências estejam carregadas para entrar no PDF
+      for (const p of (a.points || [])) {
+        if (p.photoDocId && !localPhotoUrls.value[p.photoDocId]) { try { await loadPhotoData(p.photoDocId) } catch (e) {} }
+      }
+      try {
+        const { jsPDF } = window.jspdf
+        const pdf = new jsPDF('p', 'mm', 'a4')
+        const W = pdf.internal.pageSize.getWidth()
+        const H = pdf.internal.pageSize.getHeight()
+        let y = 16
+        const line = (txt, size, style, color) => {
+          pdf.setFontSize(size || 10)
+          pdf.setFont('helvetica', style || 'normal')
+          pdf.setTextColor(...(color || [30, 30, 30]))
+          const parts = pdf.splitTextToSize(txt, W - 28)
+          parts.forEach(t => {
+            if (y > H - 16) { pdf.addPage(); y = 16 }
+            pdf.text(t, 14, y); y += (size || 10) * 0.52 + 1.6
+          })
+        }
+        pdf.setFillColor(13, 148, 136); pdf.rect(0, 0, W, 22, 'F')
+        pdf.setTextColor(255, 255, 255); pdf.setFontSize(14); pdf.setFont('helvetica', 'bold')
+        pdf.text('ControlPoint — Relatório de Auditoria', 14, 14)
+        y = 32
+        line(`Equipe auditada: ${a.team}`, 11, 'bold')
+        line(`Auditada por: ${a.auditorTeam || '—'}${a.auditorName ? ' (' + a.auditorName + ')' : ''}`)
+        line(`Data: ${fmtDate(a.date)}   ·   Turno: ${a.shift || '-'}`)
+        const atingiu = a.score >= (a.meta || meta.value)
+        line(`Conformidade: ${Math.round(a.score)}%  (meta ${a.meta || meta.value}%) — ${atingiu ? 'META ATINGIDA' : 'ABAIXO DA META'}`,
+             11, 'bold', atingiu ? [22, 163, 74] : [220, 38, 38])
+        y += 3
+        const nc = (a.points || []).filter(p => p.status === 'nok' || (p.status == null && p.checked === false))
+        line(`Pontos verificados: ${(a.points || []).length}   ·   Não conformidades: ${nc.length}`, 10)
+        y += 4
+        if (nc.length) {
+          line('NÃO CONFORMIDADES', 11, 'bold', [220, 38, 38]); y += 1
+          nc.forEach((p, i) => {
+            line(`${i + 1}. ${p.name}${p.area ? '  [' + p.area + ']' : ''}`, 10, 'bold')
+            if (p.reason || p.obs) line(`    Motivo: ${p.reason || p.obs}`, 9)
+            const t = p.treatment
+            if (t && t.status) line(`    Tratativa: ${t.status}${t.responsavel ? ' · ' + t.responsavel : ''}${t.prazo ? ' · prazo ' + fmtDate(t.prazo) : ''}`, 9, 'normal', [120, 120, 120])
+            const img = p.photoDocId ? localPhotoUrls.value[p.photoDocId] : (p.photoUrl || '')
+            if (img && img.indexOf('data:') === 0) {
+              if (y > H - 50) { pdf.addPage(); y = 16 }
+              try { pdf.addImage(img, 'JPEG', 18, y, 46, 34); y += 37 } catch (er) { /* ignora */ }
+            } else if (p.photoDocId || p.photoUrl) {
+              line('    (evidência fotográfica registrada no app)', 8, 'italic', [120, 120, 120])
+            }
+            y += 1.5
+          })
+        } else {
+          line('Nenhuma não conformidade registrada.', 10, 'bold', [22, 163, 74])
+        }
+        y += 4
+        line('PONTOS CONFORMES', 11, 'bold', [22, 163, 74])
+        ;(a.points || []).filter(p => p.status === 'ok' || p.checked).forEach(p => line('• ' + p.name, 9))
+        if (a.desconsiderada) {
+          y += 3
+          line('AVALIAÇÃO DESCONSIDERADA — contestação acatada pela administração', 10, 'bold', [220, 38, 38])
+          if (a.revisao && a.revisao.justificativa) line(`    ${a.revisao.justificativa}`, 9, 'italic')
+        } else if (a.revisao && a.revisao.status === 'acatada' && (a.revisao.pontosRevertidos || []).length) {
+          y += 3
+          line(`CONTESTAÇÃO ACATADA — ${a.revisao.pontosRevertidos.length} apontamento(s) revertido(s)`, 10, 'bold', [22, 163, 74])
+          line(`    ${a.revisao.pontosRevertidos.join(' · ')}`, 9)
+          if (a.revisao.justificativa) line(`    ${a.revisao.justificativa}`, 9, 'italic')
+        }
+        if (a.acknowledgement && a.acknowledgement.status) {
+          y += 4
+          line(`Ciência: ${a.acknowledgement.status === 'ok' ? 'de acordo' : 'contestada'} por ${a.acknowledgement.name || ''}`, 9, 'italic')
+          if (a.acknowledgement.comment) line(`    ${a.acknowledgement.comment}`, 9, 'italic')
+        }
+        pdf.setFontSize(7); pdf.setTextColor(150, 150, 150)
+        pdf.text('Gerado pelo ControlPoint em ' + new Date().toLocaleString('pt-BR'), 14, H - 8)
+        pdf.save(`Auditoria_${a.team}_${a.date}_${a.shift || ''}.pdf`.replace(/\s+/g, ''))
+        showSuccess('PDF gerado')
+      } catch (e) { showError('Erro ao gerar PDF: ' + e.message) }
+    }
+
+    const openShare = (a) => { shareFromSave.value = false; shareData.value = a }
+    const closeShare = () => {
+      shareData.value = null
+      if (shareFromSave.value) {
+        shareFromSave.value = false
+        currentView.value = 'audits'
+        auditsTab.value = 'made'
+        loadAudits()
+      }
+    }
+
+    const shareNative = async () => {
+      const text = buildReportText(shareData.value)
+      try {
+        if (navigator.share) {
+          await navigator.share({ title: 'Auditoria ' + shareData.value.team, text })
+        } else {
+          await navigator.clipboard.writeText(text)
+          showSuccess('Relatório copiado. Cole no aplicativo de mensagens.')
+        }
+      } catch (e) { if (e.name !== 'AbortError') showError('Não foi possível compartilhar') }
+    }
+
+    const shareWhatsApp = () => {
+      const text = buildReportText(shareData.value)
+      window.open('https://wa.me/?text=' + encodeURIComponent(text), '_blank')
+    }
+
+    const copyReport = async () => {
+      try {
+        await navigator.clipboard.writeText(buildReportText(shareData.value))
+        showSuccess('Relatório copiado')
+      } catch (e) { showError('Não foi possível copiar') }
+    }
+
+    /* ==================== HELPERS DE VIEW ==================== */
+    const fmtDate = (iso) => iso ? iso.split('-').reverse().join('/') : '-'
+    const initials = (n) => {
+      const w = String(n || '?').trim().split(/\s+/)
+      return ((w[0] || '?')[0] + (w[1] ? w[1][0] : '')).toUpperCase()
+    }
+    const toggleDarkMode = () => isDarkMode.value = !isDarkMode.value
+
+    return {
+      // geral
+      booting, user, profile, profileMissing, authForm, authError, loading,
+      isDarkMode, toggleDarkMode, isAdmin, myTeam, currentView, menuItems,
+      handleLogin, logout,
+      authView, goForgot, goLogin, resetEmail, resetSent, sendReset, resetAccount,
+      newPass, newPass2, savingPass, submitNewPasswordFromLink,
+      mustChangePassword, submitFirstAccessPassword, lockInfo,
+      notifications, removeNotification,
+      appVersion, versionStatus, versionInfo,
+      // config
+      teams, rotation, meta, pointsConfig, newPointName, SHIFTS,
+      addPoint, deletePoint, renamePoint, addTeam, removeTeam, newTeamName,
+      saveGeneralConfig, savingConfig,
+      // auditoria
+      auditDate, auditShift, auditorTeam, auditedTeam, adminAuditorTeam,
+      points, loadingPoints, saving, showErrors, uploadingIndex,
+      okCount, nokCount, answeredCount, progress, pendingPhotos, pendingReasons, canSubmit,
+      setStatus, markAllOk, clearAll, triggerPhoto, onPhotoSelected, removePhotoFromPoint, saveAudit, fileInput,
+      hasPhoto, photoPreview, pointsGrouped, pesoTotal, isCovering, forceOwnTeam,
+      prefs, salvandoPrefs, ordenarAberto, ordemRascunho,
+      abrirOrdenar, fecharOrdenar, moverPonto, moverParaTopo, salvarOrdem, restaurarOrdemPadrao,
+      draft, draftBanner, draftResumo, draftSavedAt, resumeDraft, discardDraft,
+      draftNaNuvem, salvandoDraft, appPronto,
+      isOnline, pendingUploads, syncing, syncNow, localPhotoUrls, loadingPhoto, openPhotoDoc, loadPhotoData,
+      lightboxUrl, openImage, closeImage, lightbox, lightboxLoading, lbItem, lbCount,
+      lbNext, lbPrev, openGalleryAt, ncPhotosOf, ncPhotoCount,
+      // auditorias
+      auditsTab, auditsList, auditsPage, auditsVisible, showMoreAudits, loadingAudits, auditsMonth, openAudits, toggleAudit,
+      receivedAverage, nonConformities, loadAudits,
+      // admin
+      adminTab, adminAudits, loadingAdminAudits, adminMonth, loadAdminAudits,
+      galleryFilter, galleryTeamFilter, galleryPointFilter, galleryAuditorFilter,
+      galleryItems, galleryPage, galleryVisible, galleryAuto, galleryPoints, galleryAuditors,
+      galleryPending, galleryEstimateMB, openGalleryItem,
+      loadingGallery, loadGalleryPhotos, showMoreGallery, galleryThumb, galleryByAuditor,
+      cleaning, cleanupMonths, cleanupProgress, cleanupOldPhotos,
+      editing, openEdit, closeEdit, setEditStatus, saveEdit, deleteAudit,
+      usersList, loadingUsers, userForm, savingUser, newUser, editUser, closeUserForm,
+      saveUser, deleteUser, resetPassword, loadUsers,
+      // relatórios
+      reportType, reportMonth, reportYear, dailyDate, loadingReports, teamStats, dailyDataList,
+      generatePDF, takeScreenshot, exportCSV,
+      // ciência e tratativa
+      ackModal, ackOf, canAck, openAck, closeAck, submitAck, pendingAcks,
+      ehValida, receivedValidCount, revisaoDe, contestada, aguardandoDecisao,
+      emailCfg, emailConfigurado, emailTestando, testarEmail, saveEmailConfig,
+      avisoManual, abrirAvisoManual, copiarAviso, fecharAvisoManual,
+      pendingReviews, myReviewed, reviewModal, savingReview, openReview, closeReview, saveReview,
+      reviewSelecionados, reviewNewScore, toggleTodosPontos, ehPontoNok,
+      treatModal, savingTreat, ncFilter, ncAll, treatStats, treatOf, isOverdue,
+      openTreat, closeTreat, saveTreat,
+      afterInput, uploadingAfter, triggerAfterPhoto, onAfterPhotoSelected,
+      // compartilhamento
+      shareData, openShare, closeShare, shareNative, shareWhatsApp, copyReport, buildReportText, auditPDF,
+      // equipes
+      ADM_TEAM, opTeams, canAuditAny, manualAudited,
+      // escala
+      scale, shiftNow, scalePreview, applyCurrentShift, scaleMismatch, teamFor,
+      // notificações
+      alertsAudits, loadingAlerts, alertsTab, ncScope, alertsTeamFilter, loadAlerts,
+      pendingList, ncList, ncRecent, ncByPoint, ncByArea, recurrences, alertsCount, auditPending,
+      // helpers
+      fmtDate, initials, chartId
+    }
+  }
+}).mount('#app')
