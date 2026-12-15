@@ -1,4 +1,233 @@
+import { createApp, ref, computed, onMounted, watch, nextTick } from 'https://unpkg.com/vue@3/dist/vue.esm-browser.js'
+import {
+  db, auth,
+  collection, addDoc, getDocs, doc, deleteDoc, query, setDoc, updateDoc,
+  where, getDoc, orderBy, limit, arrayUnion,
+  signInWithEmailAndPassword, createUserWithEmailAndPassword, onAuthStateChanged, signOut, sendPasswordResetEmail,
+  verifyPasswordResetCode, confirmPasswordReset, updatePassword,
+  createUserAsAdmin
+} from './firebase.js?v=3.13.0'
 
+createApp({
+  setup() {
+    /* ==================== ESTADO GERAL ==================== */
+    const booting = ref(true)
+    const user = ref(null)              // usuário do Firebase Auth
+    const profile = ref(null)           // documento users/{uid}
+    const profileMissing = ref(false)   // logado no Auth mas sem cadastro
+    const authForm = ref({ email: '', password: '', name: '' })
+    const authError = ref('')
+    const loading = ref(false)
+    const isDarkMode = ref(localStorage.getItem('darkMode') === 'true')
+
+    const isAdmin = computed(() => profile.value?.role === 'admin')
+    const myTeam = computed(() => profile.value?.team || '')
+
+    /* ==================== NOTIFICAÇÕES ==================== */
+    const notifications = ref([])
+    let notificationId = 0
+    const showNotification = (message, type = 'info', duration = 3200) => {
+      const id = ++notificationId
+      notifications.value.push({ id, message, type })
+      if (duration > 0) setTimeout(() => removeNotification(id), duration)
+      return id
+    }
+    const removeNotification = (id) => { notifications.value = notifications.value.filter(n => n.id !== id) }
+    const showSuccess = (m, d = 3000) => showNotification(m, 'success', d)
+    const showError = (m, d = 5000) => showNotification(m, 'error', d)
+    const showWarning = (m, d = 4000) => showNotification(m, 'warning', d)
+    const showInfo = (m, d = 3000) => showNotification(m, 'info', d)
+
+    /* ==================== VERSÃO ==================== */
+    const appVersion = ref('3.13.0')
+    const versionStatus = ref('Stable')
+    const versionInfo = ref({})
+    const loadVersionInfo = async () => {
+      try {
+        const r = await fetch('./version.json')
+        if (!r.ok) return
+        const d = await r.json()
+        appVersion.value = d.version
+        versionStatus.value = (d.status || '').charAt(0).toUpperCase() + (d.status || '').slice(1)
+        versionInfo.value = d
+      } catch (e) { /* offline */ }
+    }
+
+    /* ==================== NAVEGAÇÃO ==================== */
+    const currentView = ref('audit')
+    const menuItems = computed(() => {
+      const base = [
+        { id: 'audit', label: 'Auditar', icon: 'fas fa-clipboard-check' },
+        { id: 'audits', label: 'Auditorias', icon: 'fas fa-inbox' },
+        { id: 'reports', label: 'Relatórios', icon: 'fas fa-chart-pie' }
+      ]
+      if (isAdmin.value) base.push({ id: 'admin', label: 'Admin', icon: 'fas fa-user-shield' })
+      base.push({ id: 'about', label: 'Sobre', icon: 'fas fa-circle-info' })
+      return base
+    })
+
+    /* ==================== CONFIGURAÇÃO ==================== */
+    const ADM_TEAM = 'ADM'
+    const DEFAULT_TEAMS = ['Equipe 1', 'Equipe 2', 'Equipe 3', 'Equipe 4', ADM_TEAM]
+    // Rodízio: quem chega audita quem sai
+    const DEFAULT_ROTATION = { 'Equipe 1': 'Equipe 4', 'Equipe 4': 'Equipe 3', 'Equipe 3': 'Equipe 2', 'Equipe 2': 'Equipe 1' }
+    const SHIFTS = ['Dia', 'Noite']
+
+    const teams = ref([...DEFAULT_TEAMS])
+    const opTeams = computed(() => teams.value.filter(t => t !== ADM_TEAM))
+    const rotation = ref({ ...DEFAULT_ROTATION })
+    const meta = ref(93)
+    const pointsConfig = ref([])
+    const newPointName = ref('')
+    const configLoaded = ref(false)
+
+    const loadConfig = async () => {
+      if (!db) return
+      try {
+        const [mSnap, rSnap, tSnap, eSnap, mailSnap] = await Promise.all([
+          getDoc(doc(db, 'config_geral', 'meta_padrao')),
+          getDoc(doc(db, 'config_geral', 'rodizio')),
+          getDoc(doc(db, 'config_geral', 'equipes')),
+          getDoc(doc(db, 'config_geral', 'escala')),
+          getDoc(doc(db, 'config_geral', 'email'))
+        ])
+        if (eSnap.exists()) scale.value = { ...DEFAULT_SCALE, ...eSnap.data() }
+        if (mailSnap.exists()) emailCfg.value = { ...DEFAULT_EMAIL, ...mailSnap.data() }
+        if (mSnap.exists()) meta.value = mSnap.data().valor ?? 93
+        if (tSnap.exists() && Array.isArray(tSnap.data().lista) && tSnap.data().lista.length) teams.value = tSnap.data().lista
+        if (rSnap.exists() && rSnap.data().mapa) rotation.value = rSnap.data().mapa
+        else rotation.value = { ...DEFAULT_ROTATION }
+      } catch (e) { console.warn('Config padrão em uso:', e.message) }
+      configLoaded.value = true
+    }
+
+    const loadMasterPoints = async () => {
+      if (!db) return
+      loadingPoints.value = true
+      try {
+        const snap = await getDocs(query(collection(db, 'config_pontos')))
+        const list = []
+        snap.forEach(d => list.push({ id: d.id, ...d.data() }))
+        list.sort((a, b) => (a.ordem ?? 999) - (b.ordem ?? 999) || String(a.name).localeCompare(String(b.name)))
+        pointsConfig.value = list.map(p => ({ ...p, area: p.area || 'Geral', peso: p.peso || 1 }))
+      } catch (e) { console.error('Erro ao carregar pontos:', e) }
+      finally { loadingPoints.value = false }
+    }
+
+    /* ==================== ORDEM DOS PONTOS (POR AUDITOR) ====================
+       Cada auditor percorre a fábrica num caminho próprio, que nem sempre segue
+       a ordem cadastrada nem a divisão por área. A ordem escolhida fica salva no
+       aparelho e no banco, então vale em qualquer celular em que ele entrar. */
+    const DEFAULT_PREFS = { ordemPontos: [], usarOrdemPropria: false }
+    const prefs = ref({ ...DEFAULT_PREFS })
+    const salvandoPrefs = ref(false)
+    const ordenarAberto = ref(false)
+    const ordemRascunho = ref([])     // lista em edição dentro do modal
+
+    const prefsKey = () => 'cp_prefs_' + (user.value?.uid || 'anon')
+    const prefsRef = () => doc(db, 'user_prefs', user.value.uid)
+
+    const loadPrefs = async () => {
+      let local = null, remoto = null
+      try {
+        const raw = localStorage.getItem(prefsKey())
+        if (raw) local = JSON.parse(raw)
+      } catch (e) {}
+      if (db && user.value) {
+        try {
+          const snap = await getDoc(prefsRef())
+          if (snap.exists()) remoto = snap.data()
+        } catch (e) { /* sem acesso ou offline: vale o local */ }
+      }
+      let escolhido = local
+      if (remoto && (!local || (remoto.updatedAt || '') > (local.updatedAt || ''))) escolhido = remoto
+      if (escolhido) prefs.value = { ...DEFAULT_PREFS, ...escolhido }
+    }
+
+    const savePrefs = async () => {
+      const payload = {
+        ...prefs.value,
+        uid: user.value.uid,
+        updatedAt: new Date().toISOString()
+      }
+      prefs.value = { ...prefs.value, updatedAt: payload.updatedAt }
+      try { localStorage.setItem(prefsKey(), JSON.stringify(payload)) } catch (e) {}
+      if (!db || !user.value) return
+      try { await setDoc(prefsRef(), payload) }
+      catch (e) { console.warn('Preferência não subiu agora:', e.message) }
+    }
+
+    /* Pontos na ordem que vale para este auditor. Pontos criados depois pelo
+       administrador entram no fim, sem precisar reordenar tudo de novo. */
+    const pontosOrdenados = computed(() => {
+      const base = pointsConfig.value
+      const ordem = prefs.value.ordemPontos || []
+      if (!prefs.value.usarOrdemPropria || !ordem.length) return base
+      const pos = new Map(ordem.map((id, i) => [id, i]))
+      return base.slice().sort((a, b) => {
+        const ia = pos.has(a.id) ? pos.get(a.id) : 10000 + (a.ordem ?? 999)
+        const ib = pos.has(b.id) ? pos.get(b.id) : 10000 + (b.ordem ?? 999)
+        return ia - ib
+      })
+    })
+
+    /* Reordena a auditoria em andamento sem perder nada: os objetos são os mesmos,
+       só mudam de lugar, então fotos, status e motivos seguem intactos. */
+    const aplicarOrdemNosPontos = () => {
+      if (!points.value.length) return
+      const desejada = pontosOrdenados.value.map(p => p.id)
+      const pos = new Map(desejada.map((id, i) => [id, i]))
+      points.value = points.value.slice().sort((a, b) =>
+        (pos.has(a.id) ? pos.get(a.id) : 9999) - (pos.has(b.id) ? pos.get(b.id) : 9999))
+    }
+
+    /* --- Modal de ordenação --- */
+    const abrirOrdenar = () => {
+      ordemRascunho.value = pontosOrdenados.value.map(p => ({
+        id: p.id, name: p.name, area: p.area || 'Geral'
+      }))
+      ordenarAberto.value = true
+    }
+    const fecharOrdenar = () => { ordenarAberto.value = false }
+
+    const moverPonto = (i, delta) => {
+      const lista = ordemRascunho.value
+      const j = i + delta
+      if (j < 0 || j >= lista.length) return
+      const copia = lista.slice()
+      const [item] = copia.splice(i, 1)
+      copia.splice(j, 0, item)
+      ordemRascunho.value = copia
+    }
+    const moverParaTopo = (i) => {
+      const copia = ordemRascunho.value.slice()
+      const [item] = copia.splice(i, 1)
+      copia.unshift(item)
+      ordemRascunho.value = copia
+    }
+
+    const salvarOrdem = async () => {
+      salvandoPrefs.value = true
+      try {
+        prefs.value = {
+          ...prefs.value,
+          ordemPontos: ordemRascunho.value.map(p => p.id),
+          usarOrdemPropria: true
+        }
+        await savePrefs()
+        aplicarOrdemNosPontos()
+        fecharOrdenar()
+        showSuccess('Sua ordem foi salva e vale em qualquer aparelho')
+      } catch (e) { showError('Erro ao salvar a ordem: ' + e.message) }
+      finally { salvandoPrefs.value = false }
+    }
+
+    const restaurarOrdemPadrao = async () => {
+      salvandoPrefs.value = true
+      try {
+        prefs.value = { ...prefs.value, ordemPontos: [], usarOrdemPropria: false }
+        await savePrefs()
+        aplicarOrdemNosPontos()
         fecharOrdenar()
         showInfo('Ordem padrão restaurada, agrupada por área')
       } catch (e) { showError('Erro: ' + e.message) }
